@@ -119,6 +119,7 @@ ALLOWED_STRATEGIES = {
 
 MAX_TEST_QTY = 1
 MAX_LIVE_SHARE_QTY = 20
+MAX_REGULAR_SHARE_QTY = 50
 DUPLICATE_WINDOW_SECONDS = 20
 
 
@@ -759,6 +760,11 @@ def live_order_capability_ready():
 def parse_share_quantity(payload):
     """Return a safe whole-share quantity supplied by TradingView."""
     raw_value = payload.get("qty", payload.get("size"))
+    max_qty = (
+        MAX_REGULAR_SHARE_QTY
+        if str(payload.get("strategy", "")).strip() == "SOXL_REGULAR"
+        else MAX_LIVE_SHARE_QTY
+    )
 
     try:
         numeric_value = float(raw_value)
@@ -771,11 +777,11 @@ def parse_share_quantity(payload):
     ):
         return (None, "qty must be a positive whole number")
 
-    if numeric_value > MAX_LIVE_SHARE_QTY:
+    if numeric_value > max_qty:
         return (
             None,
             f"qty exceeds the maximum permitted live quantity of "
-            f"{MAX_LIVE_SHARE_QTY} shares"
+            f"{max_qty} shares"
         )
 
     return (int(numeric_value), None)
@@ -5951,7 +5957,7 @@ def webhook(token):
     )
 
     # Both authorized SOXL strategies take quantity from TradingView.
-    # parse_share_quantity enforces the 1-to-20 live safety range.
+    # Regular permits 1-to-50 shares; all other strategies retain 1-to-20.
     quantity, quantity_error = parse_share_quantity(payload)
 
     if quantity_error:
