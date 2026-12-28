@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import urlencode
 
 import requests
-from flask import Flask, jsonify, redirect, request, send_file
+from flask import Flask, g, jsonify, redirect, request, send_file
 
 app = Flask(__name__)
 
@@ -4851,7 +4851,7 @@ def submit_sim_market_order(
 # LIVE POSITION / CONFIRM / ORDER HELPERS
 # ==============================================================
 
-def get_soxl_live_position(access_token):
+def get_soxl_live_position(access_token, http=None):
     if not TS_LIVE_ACCOUNT_ID:
         return (
             False,
@@ -4867,7 +4867,7 @@ def get_soxl_live_position(access_token):
     )
 
     try:
-        response = requests.get(
+        response = (http if http is not None else requests).get(
             url,
             headers=ts_headers(access_token),
             timeout=20
@@ -4981,7 +4981,8 @@ def submit_live_market_order(
     access_token,
     action,
     strategy_name,
-    quantity
+    quantity,
+    http=None
 ):
     if action not in {"BUY", "SELL"}:
         return (False, {"error": "action must be BUY or SELL"})
@@ -5030,7 +5031,7 @@ def submit_live_market_order(
     order = build_live_market_order(action, quantity)
 
     try:
-        response = requests.post(
+        response = (http if http is not None else requests).post(
             url,
             headers=ts_headers(access_token),
             json=order,
@@ -5875,8 +5876,19 @@ def position_test():
 # WEBHOOK
 # ==============================================================
 
+@app.after_request
+def log_webhook_response_time(response):
+    # Record service-side elapsed time, without the URL/token or payload.
+    start = getattr(g, "soxl_webhook_started", None)
+    if start is not None:
+        log.info("WEBHOOK RESPONSE | status=%s elapsed_ms=%.1f",
+                 response.status_code, (time.perf_counter() - start) * 1000)
+    return response
+
+
 @app.post("/webhook/<token>")
 def webhook(token):
+    g.soxl_webhook_started = time.perf_counter()
 
     # ----------------------------------------------------------
     # TOKEN CHECK
@@ -6149,7 +6161,10 @@ def webhook(token):
                 "message": "Duplicate LIVE signal blocked."
             }), 200
 
+        auth_started = time.perf_counter()
         access_token, error = get_valid_access_token()
+        log.info("LIVE WEBHOOK AUTH | strategy=%s elapsed_ms=%.1f authenticated=%s",
+                 strategy_name, (time.perf_counter() - auth_started) * 1000, bool(access_token))
         if not access_token:
             return jsonify({
                 "ok": False, "received": True, "order_sent": False,
@@ -6160,8 +6175,17 @@ def webhook(token):
 
         # Serialize account check + order submission so simultaneous
         # Regular/Overnight signals cannot race each other.
-        with live_order_lock:
-            pos_ok, position_qty, pos_body = get_soxl_live_position(access_token)
+        lock_started = time.perf_counter()
+        # Reuse the same HTTPS connection for the position GET and order POST.
+        # A session scoped to this locked webhook avoids shared mutable state;
+        # no background orders, automatic retries, or early acknowledgements.
+        with live_order_lock, requests.Session() as live_http:
+            log.info("LIVE WEBHOOK LOCK | strategy=%s elapsed_ms=%.1f",
+                     strategy_name, (time.perf_counter() - lock_started) * 1000)
+            pos_started = time.perf_counter()
+            pos_ok, position_qty, pos_body = get_soxl_live_position(access_token, http=live_http)
+            log.info("LIVE WEBHOOK POSITION | strategy=%s elapsed_ms=%.1f ok=%s",
+                     strategy_name, (time.perf_counter() - pos_started) * 1000, pos_ok)
 
             if not pos_ok:
                 return jsonify({
@@ -6192,9 +6216,12 @@ def webhook(token):
                     "position_quantity": position_qty,
                 }), 200
 
+            order_started = time.perf_counter()
             order_ok, order_response = submit_live_market_order(
-                access_token, action, strategy_name, quantity
+                access_token, action, strategy_name, quantity, http=live_http
             )
+            log.info("LIVE WEBHOOK SUBMIT | strategy=%s elapsed_ms=%.1f ok=%s",
+                     strategy_name, (time.perf_counter() - order_started) * 1000, order_ok)
 
             if not order_ok:
                 log.error(
